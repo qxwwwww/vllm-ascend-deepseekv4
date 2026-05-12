@@ -60,6 +60,15 @@ from vllm_ascend.utils import (
     get_ascend_device_type,
     register_ascend_customop,
 )
+# 边云协同所需的并行状态判断函数与通信工具：
+# is_edge_device / is_cloud_device — 判断本节点是 Edge 侧还是 Cloud 侧
+# edge_cloud_broadcast_recv — 边云统一广播接收：NPU0 做 PP 异步收 + TP 同步/异步广播，
+#                              非 NPU0 只做 TP 异步广播收
+from vllm_ascend.distributed.parallel_state import (
+    edge_cloud_broadcast_recv,
+    is_edge_device,
+    is_cloud_device,
+)
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
 torch._dynamo.trace_rules.clear_lru_cache()  # noqa: E402
@@ -316,12 +325,21 @@ class NPUWorker(WorkerBase):
         init_workspace_manager(self.device, num_ubatches)
         # Init ModelRunner here, so that we have access to self.device.
         if self.use_v2_model_runner:
-            logger.warning("npu model runner v2 is in developing, some features doesn't work for now.")
-            from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
+            logger.warning(
+                "npu model runner v2 is in developing, "
+                "some features doesn't work for now."
+            )
+            from vllm_ascend.worker.v2.model_runner import (
+                NPUModelRunner as NPUModelRunnerV2,
+            )
 
-            self.model_runner = NPUModelRunnerV2(self.vllm_config, self.device)
+            self.model_runner = NPUModelRunnerV2(
+                self.vllm_config, self.device
+            )
         else:
-            self.model_runner = NPUModelRunner(self.vllm_config, self.device)
+            self.model_runner = NPUModelRunner(
+                self.vllm_config, self.device
+            )
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -368,6 +386,7 @@ class NPUWorker(WorkerBase):
         if envs_ascend.MSMONITOR_USE_DAEMON:
             dp.step()
 
+        # 等待上一轮异步发送完成，避免跨迭代重叠导致通信句柄泄漏
         if self._pp_send_work:
             for handle in self._pp_send_work:
                 handle.wait()
@@ -375,41 +394,102 @@ class NPUWorker(WorkerBase):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and not get_pp_group().is_first_rank:
+
+        # ==================== 接收阶段：根据节点角色决定接收方式 ====================
+        if forward_pass:
+            if is_cloud_device():
+                # Cloud 侧：通过 edge_cloud_broadcast_recv 统一接收 Edge 发来的中间状态。
+                # 内部逻辑：NPU0 调用 PP-group irecv 收 Edge 数据，再 TP-broadcast 到本节点
+                # 其他 TP rank；非 NPU0 直接参与 TP-broadcast 接收。
+                tensor_dict, handles, postprocess = edge_cloud_broadcast_recv()
+                intermediate_tensors = AsyncIntermediateTensors(
+                    tensor_dict,
+                    comm_handles=handles,
+                    comm_postprocess=postprocess,
+                )
+            # 标准非边云 PP：沿用原来的 irecv_tensor_dict 异步接收
+            elif not get_pp_group().is_first_rank:
+                # If flashcomm1 is used, this all_gather_group parameter needs to be removed, otherwise
+                # it will conflict with the all-gather operation in flashcomm1.
+                if enable_sp():
+                    all_gather_group = None
+                else:
+                    all_gather_group = get_tp_group()
+                tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                    all_gather_group=all_gather_group
+                )
+                assert tensor_dict is not None
+                intermediate_tensors = AsyncIntermediateTensors(
+                    tensor_dict,
+                    comm_handles=comm_handles,
+                    comm_postprocess=comm_postprocess,
+                )
+
+        # ==================== 第一次执行模型前向 ====================
+        # Edge：intermediate_tensors=None → runner 执行 segment_a（embedding + 首段）
+        # Cloud：intermediate_tensors 已接收 → runner 执行 segment_c（中段）
+        # 标准 PP：同原有逻辑
+        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
+            return output
+
+        # 此时 output 必须是 IntermediateTensors，说明本阶段为边云中间阶段，需继续通信
+        assert isinstance(output, IntermediateTensors)
+        parallel_config = self.vllm_config.parallel_config
+
+        # ==================== 发送 / 二次执行阶段 ====================
+        if is_edge_device():
+            # Edge 侧两阶段执行：
+            #   阶段1 已完成（segment_a），output 为 IntermediateTensors
+            #   阶段2：isend → recv → segment_e（尾段 + logits/sampling）
+
+            # 仅 NPU0（pp_group.world_size == 2）负责跨节点 PP 发送；
+            # 非 NPU0 不参与 PP 发送，后续通过 edge_cloud_broadcast_recv 接收 TP 广播即可。
+            if get_pp_group().world_size == 2:
+                self._pp_send_work = get_pp_group().isend_tensor_dict(output.tensors)
+
+            # 统一广播接收 Cloud 回传的中间状态（内部处理 TP 广播）
+            tensor_dict, handles, postprocess = edge_cloud_broadcast_recv()
+            intermediate_tensors = AsyncIntermediateTensors(
+                tensor_dict,
+                comm_handles=handles,
+                comm_postprocess=postprocess,
+            )
+
+            # 阶段2：执行 segment_e（尾段），最终返回 ModelRunnerOutput（含 logits + sampling）
+            # 注意：两次 execute_model 调用共用同一个 scheduler_output，
+            # runner 内部在第一次调用时已通过 _update_states 更新了 persistent batch 状态。
+            # 第二次调用时 runner 会跳过 _update_states（避免重复更新），但仍使用已更新的状态
+            # 构建 attn_metadata，因此两次调用的 metadata 是一致的。
+            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+            if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
+                return output
+            return output
+
+        elif is_cloud_device():
+            # Cloud 侧：segment_c 执行完毕，output 为 IntermediateTensors，
+            # 只需异步发回 Edge，本侧不执行 sampling，最终返回 None。
+            if get_pp_group().world_size == 2:
+                self._pp_send_work = get_pp_group().isend_tensor_dict(output.tensors)
+
+            # Cloud 无 logits 计算，直接返回 None（由 Edge 侧负责最终输出）
+            return None
+
+        else:
+            # 标准非边云 PP：沿用原来的 isend_tensor_dict 异步发送
+            assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
             # If flashcomm1 is used, this all_gather_group parameter needs to be removed, otherwise
             # it will conflict with the all-gather operation in flashcomm1.
             if enable_sp():
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
-            assert tensor_dict is not None
-            intermediate_tensors = AsyncIntermediateTensors(
-                tensor_dict,
-                comm_handles=comm_handles,
-                comm_postprocess=comm_postprocess,
+            self._pp_send_work = get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=all_gather_group,
             )
 
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
-        if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):
-            return output
-
-        assert isinstance(output, IntermediateTensors)
-        parallel_config = self.vllm_config.parallel_config
-        assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
-        # If flashcomm1 is used, this all_gather_group parameter needs to be removed, otherwise
-        # it will conflict with the all-gather operation in flashcomm1.
-        if enable_sp():
-            all_gather_group = None
-        else:
-            all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=all_gather_group,
-        )
-
+        # 以下逻辑仅对非边云 PP（或带有 KV transfer 的场景）生效
         kv_connector_output = output.kv_connector_output
         if not kv_connector_output:
             return None
