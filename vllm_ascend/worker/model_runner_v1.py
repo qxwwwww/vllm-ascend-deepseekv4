@@ -603,6 +603,10 @@ class NPUModelRunner(GPUModelRunner):
             return segment
         if not self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             return segment
+        # profile / dummy_run / capture 期间跳过图包装，避免跨节点 HCCL 通信
+        # 与 torch.npu.NPUGraph 死锁；同时防止图捕获到无效的跨节点状态
+        if self._is_dummy_or_profile_run():
+            return segment
 
         return ACLGraphWrapper(
             segment,
@@ -666,6 +670,16 @@ class NPUModelRunner(GPUModelRunner):
 
         # 权重后处理：量化/格式调整
         process_weights_after_loading(self.model, self.vllm_config)
+
+        # 注入模型专属的 forward_edge_cloud_segment 实现
+        # 根据模型类型选择对应的 monkey patch 模块
+        if self._is_deepseek_v4:
+            import vllm_ascend.patch.models.deepseek_v4_edge_cloud  # noqa: F401
+        elif self._is_qwen3_5:
+            import vllm_ascend.patch.models.qwen3_5_edge_cloud  # noqa: F401
+        else:
+            # 通用 Llama 风格模型（Qwen2、GLM、Llama 等）
+            import vllm_ascend.patch.models.llama_edge_cloud  # noqa: F401
 
         # 创建分段 callable 并按需包装 ACLGraphWrapper
         model = self.model
@@ -2115,6 +2129,10 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 # Step 2：执行 Segment E（尾 tail_k 层 + norm）
                 # intermediate_tensors 已由 NPUWorker 从 Cloud 侧接收
+                #
+                # 注意：segment_e 与 segment_a 共用同一个 scheduler_output，num_tokens
+                # 保持不变（scheduler_output 在同一迭代内不变化）。若两者 num_tokens
+                # 出现不一致，会导致 cudagraph shape 不匹配，引发图执行错误。
                 # 关键：重置 layer_idx，使 weight_prefetch / EPLB 定位到尾段起始层，
                 # 执行完毕后恢复原值，避免影响后续非边云路径
                 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -2144,6 +2162,19 @@ class NPUModelRunner(GPUModelRunner):
                 return hidden_states
         else:
             # Cloud 侧：只执行 segment_c（中段）
+            # Cloud 侧不做 sampling，最终由 Edge 侧负责采样输出
+            assert self.edge_cloud_cfg.role == "cloud", (
+                "Cloud segment_c should only be executed when role == 'cloud'"
+            )
+            # Warmup（profile_run）期间，Cloud 通过 PP non-first rank 路径自行构造
+            # minimal intermediate_tensors（仅含 shape 信息）用于图捕获，此时 intermediate_tensors
+            # 不为 None 但也是 dummy。运行时 real inference 时，intermediate_tensors 由
+            # Worker 层从 Edge 侧接收，为真实的 HiddenStates。区分方式：检查 in_profile_run。
+            in_warmup = getattr(forward_context, "in_profile_run", False)
+            assert intermediate_tensors is not None or in_warmup, (
+                "Cloud segment_c requires intermediate_tensors from Edge side"
+            )
+
             seg_c = self.segment_c_wrapper if use_graph else self.segment_c
 
             if use_graph and self.enable_enpu:
@@ -2160,6 +2191,7 @@ class NPUModelRunner(GPUModelRunner):
                 self._update_full_graph_params_if_needed(
                     forward_context, num_tokens_padded, positions
                 )
+            # Cloud 必须返回 IntermediateTensors，供 Worker 层发回 Edge 并最终由 Edge 计算 logits
             assert isinstance(hidden_states, IntermediateTensors)
             return hidden_states
 
@@ -2833,9 +2865,25 @@ class NPUModelRunner(GPUModelRunner):
                     max_actual_tokens = self.max_num_tokens
                     if enable_sp():
                         max_actual_tokens = (self.max_num_tokens + tp_size - 1) // tp_size
-                    self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
-                        batch_size=max_actual_tokens, dtype=self.dtype, device=self.device
-                    )
+                    if self._edge_cloud_enabled:
+                        # 边云模式：不调用 model.make_empty_intermediate_tensors
+                        # （该方法仅 DeepSeek-V4 模型有，标准 Llama/Qwen 模型没有，
+                        # 会触发 AttributeError）。改为构造 minimal IntermediateTensors，
+                        # 同时包含 hidden_states 和 residual（标准模型需要），
+                        # 满足 warmup 执行时的 shape 需求。真实推理时由 Edge 侧发送真实值。
+                        hidden_size = self.model_config.hf_config.hidden_size
+                        dummy_hidden = torch.zeros(
+                            max_actual_tokens, hidden_size, dtype=self.dtype, device=self.device
+                        )
+                        # residual 与 hidden_states 同 shape，满足 layer(residual=None) 的初次调用
+                        self.intermediate_tensors = {
+                            "hidden_states": dummy_hidden,
+                            "residual": dummy_hidden.new_zeros(max_actual_tokens, hidden_size),
+                        }
+                    else:
+                        self.intermediate_tensors = self.model.make_empty_intermediate_tensors(
+                            batch_size=max_actual_tokens, dtype=self.dtype, device=self.device
+                        )
                 intermediate_tensors = IntermediateTensors(
                     {k: v[:intermediate_tokens] for k, v in self.intermediate_tensors.items()}
                 )
@@ -3896,6 +3944,12 @@ class NPUModelRunner(GPUModelRunner):
                 set_draft_graph_params(self.cudagraph_batch_sizes)
 
     def capture_model(self) -> None:
+        # 边云模式：图的捕获已在 warmup（_dummy_run）阶段完成。
+        # self.model 为自定义对象（包含 PPMissingLayer），并非标准 nn.Module，
+        # 因此父类的模块遍历式 capture 对边云 segment 无意义，跳过以避免潜在错误。
+        if self._edge_cloud_enabled:
+            return
+
         gpu_model_runner_cls = next((cls for cls in self.__class__.__mro__ if cls.__name__ == "GPUModelRunner"), None)
         if gpu_model_runner_cls is None:
             raise TypeError("Could not find GPUModelRunner in the MRO. The class hierarchy may have changed.")
